@@ -1,0 +1,4 @@
+.env
+cache.db
+__pycache__/
+graphify-out/

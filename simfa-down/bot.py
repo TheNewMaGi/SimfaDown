@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -69,7 +70,7 @@ MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "3"))   # دانلود همزمان
 MAX_HEAVY = int(os.getenv("MAX_HEAVY", "1"))         # تبدیل صوت (MP3/اسپاتیفای/ساندکلود) همزمان
 MAX_PER_USER = int(os.getenv("MAX_PER_USER", "2"))   # درخواست همزمان هر کاربر
 DL_THREADS = int(os.getenv("DL_THREADS", "8"))       # اتصال موازی برای هر دانلود
-JOB_TIMEOUT = int(os.getenv("JOB_TIMEOUT", "600"))   # سقف هر دانلود/ساخت فایل (ثانیه)
+JOB_TIMEOUT = int(os.getenv("JOB_TIMEOUT", "600"))   # سقف هر دانلود/ساخت فایل (ثانیه)؛ بعدش دانلود متوقف می‌شود
 SPOTIFY_TIMEOUT = int(os.getenv("SPOTIFY_TIMEOUT", "45"))  # سقف پیدا کردن یک آهنگ اسپاتیفای
 # سقف آپلود تلگرام (بدون سرور محلی Bot API): ۴۹ مگابایت
 MAX_FILE_MB = float(os.getenv("MAX_FILE_MB", "49"))
@@ -90,8 +91,23 @@ HEAVY = asyncio.Semaphore(MAX_HEAVY)
 INFLIGHT: dict[str, asyncio.Future] = {}
 USER_ACTIVE: dict[int, int] = {}
 CHAT_LOCKS: dict[int, asyncio.Lock] = {}
-DZ_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="deezer")
+DZ_POOL = ThreadPoolExecutor(max_workers=max(2, MAX_HEAVY), thread_name_prefix="deezer")
 BOT_USERNAME = ""
+TASKS: set[asyncio.Task] = set()
+
+
+def spawn(coro) -> asyncio.Task:
+    """تسک پس‌زمینه را نگه می‌دارد تا وسط کار جمع‌آوری نشود."""
+    task = asyncio.create_task(coro)
+    TASKS.add(task)
+
+    def _done(t: asyncio.Task) -> None:
+        TASKS.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            log.error("background task failed", exc_info=t.exception())
+
+    task.add_done_callback(_done)
+    return task
 
 # ───────────────────────────── پلتفرم‌ها ─────────────────────────────
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
@@ -256,28 +272,90 @@ def natural_key(p: Path):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", p.name)]
 
 
+class JobCancelled(Exception):
+    """دانلود به‌خاطر رسیدن به JOB_TIMEOUT لغو شد."""
+
+
+_JOB = threading.local()
+
+
+class CancelToken:
+    """یک دانلود را با کشتن پروسه‌های فرزند و علامت‌گذاری thread متوقف می‌کند."""
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self._procs: set[subprocess.Popen] = set()
+        self._lock = threading.Lock()
+
+    def register(self, proc: subprocess.Popen) -> bool:
+        with self._lock:
+            if self.event.is_set():
+                return False
+            self._procs.add(proc)
+            return True
+
+    def unregister(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def cancel(self) -> None:
+        self.event.set()
+        with self._lock:
+            procs = list(self._procs)
+        for proc in procs:
+            kill_proc(proc)
+
+
+def current_token() -> CancelToken | None:
+    return getattr(_JOB, "token", None)
+
+
+def check_cancel() -> None:
+    tok = current_token()
+    if tok and tok.event.is_set():
+        raise JobCancelled("job cancelled")
+
+
+def kill_proc(proc: subprocess.Popen) -> None:
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:  # noqa: BLE001
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run_cmd(cmd: list[str], timeout: float, cwd: str | None = None) -> tuple[int, str, str]:
     """اجرای یک دستور با مهلت سخت؛ در صورت تایم‌اوت کل پروسه (و فرزندانش) کشته می‌شود."""
     kwargs: dict = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
                         env=subprocess_env(), encoding="utf-8", errors="replace")
     if os.name != "nt":
         kwargs["start_new_session"] = True
+    check_cancel()
+    tok = current_token()
     proc = subprocess.Popen(cmd, **kwargs)
+    if tok and not tok.register(proc):
+        kill_proc(proc)
+        raise JobCancelled("job cancelled")
     try:
-        out, err = proc.communicate(timeout=max(1.0, timeout))
-    except subprocess.TimeoutExpired:
         try:
-            if os.name != "nt":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            proc.communicate(timeout=5)
-        except Exception:  # noqa: BLE001
-            pass
-        raise TimeoutError(f"command timed out after {timeout:.0f}s")
+            out, err = proc.communicate(timeout=max(1.0, timeout))
+        except subprocess.TimeoutExpired:
+            kill_proc(proc)
+            try:
+                proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                pass
+            raise TimeoutError(f"command timed out after {timeout:.0f}s")
+    finally:
+        if tok:
+            tok.unregister(proc)
+    check_cancel()
     return proc.returncode, out or "", err or ""
 
 
@@ -328,6 +406,10 @@ def split_file(path: Path, limit: int, max_parts: int = 24) -> list[Path] | None
 
 
 # ───────────────────────────── دانلودرها (در thread اجرا می‌شوند) ─────────────────────────────
+def _cancel_hook(_d: dict) -> None:
+    check_cancel()
+
+
 def _ydl_base(outdir: str) -> dict:
     o = {
         "outtmpl": f"{outdir}/%(id)s.%(ext)s",
@@ -341,6 +423,7 @@ def _ydl_base(outdir: str) -> dict:
         "socket_timeout": 15,
         "nopart": True,
         "restrictfilenames": True,
+        "progress_hooks": [_cancel_hook],
     }
     if COOKIES:
         o["cookiefile"] = COOKIES
@@ -372,6 +455,7 @@ def _files_of(entry: dict) -> list[str]:
 
 def _probe_duration(url: str) -> int:
     """فقط مدت‌زمان را سبک می‌خواند تا سریع تصمیم بگیریم."""
+    check_cancel()
     try:
         opts = _ydl_base("/tmp")
         opts["skip_download"] = True
@@ -408,12 +492,15 @@ def _is_mp4_video(f: dict) -> bool:
     return (f.get("vcodec") or "").startswith(("avc1", "h264")) and f.get("ext") == "mp4"
 
 
-def _pick_formats(info: dict, max_h: int, limit: int | None,
+def _pick_formats(info: dict, max_h: int | None, limit: int | None,
                   prefer_small: bool = False) -> tuple[str | None, dict | None, dict | None]:
     """بهترین فرمت ویدیو با کیفیت <= max_h که (اگر limit داده شود) در سقف حجم جا شود."""
     formats = [f for f in (info.get("formats") or []) if f.get("format_id")]
     if not formats:
-        return (f"best[height<={max_h}]/best" if limit is None else None), None, None
+        if limit is not None:
+            return None, None, None
+        sel = f"best[height<={max_h}]/best" if max_h is not None else "best"
+        return sel, None, None
     duration = int(info.get("duration") or 0)
     auds = [f for f in formats
             if (f.get("acodec") or "none") not in ("none", "")
@@ -427,9 +514,14 @@ def _pick_formats(info: dict, max_h: int, limit: int | None,
     budget = int(limit * 0.93) if limit else None
     vids = [f for f in formats
             if (f.get("vcodec") or "none") not in ("none", "")
-            and _min_dim(f) and _min_dim(f) <= max_h]
+            and (max_h is None or (_min_dim(f) and _min_dim(f) <= max_h))]
     if prefer_small:
-        vids.sort(key=lambda f: (-_min_dim(f), f.get("tbr") or 0))
+        def _small_key(f: dict) -> tuple:
+            d = _min_dim(f)
+            if d and d <= 480:
+                return (0, -d, f.get("tbr") or 0)
+            return (1, d or 10**9, f.get("tbr") or 0)
+        vids.sort(key=_small_key)
     else:
         vids.sort(key=lambda f: (_min_dim(f), _is_mp4_video(f), f.get("tbr") or 0), reverse=True)
     best_any = vids[0] if vids else None
@@ -507,6 +599,9 @@ def _download_video_entry(entry: dict, src_url: str, outdir: str) -> Item | None
     if not selector:
         # هیچ فرمت آماده‌ای از پیش زیر سقف نیست: کم‌حجم‌ترین ۴۸۰p را می‌گیریم و انکود می‌کنیم
         selector, vf, af = _pick_formats(entry, 480, None, prefer_small=True)
+    if not selector:
+        # بعضی سایت‌ها (مثل اینستاگرام) فقط نسخهٔ بزرگ‌تر از ۴۸۰p دارند؛ همان را انکود می‌کنیم
+        selector, vf, af = _pick_formats(entry, None, None, prefer_small=True)
     if not selector:
         return None
     opts = _ydl_base(outdir)
@@ -726,6 +821,7 @@ def _prepare_photo(p: Path) -> Path:
 
 # ───────────────────────────── اسپاتیفای ─────────────────────────────
 def _http_get(url: str, timeout: float = 8) -> str:
+    check_cancel()
     req = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
     handlers = []
     if DOWNLOAD_PROXY:
@@ -737,6 +833,7 @@ def _http_get(url: str, timeout: float = 8) -> str:
 
 def _http_final_url(url: str, timeout: float = 8) -> str:
     """لینک کوتاه (spotify.link) را تا آدرس نهایی دنبال می‌کند."""
+    check_cancel()
     req = Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
     handlers = []
     if DOWNLOAD_PROXY:
@@ -928,6 +1025,7 @@ def _deezer_find(meta: dict) -> dict | None:
     queries.append(f"{artist} {title}".strip())
     data = None
     for q in queries:
+        check_cancel()
         try:
             data = json.loads(_http_get(
                 "https://api.deezer.com/search?" + urlencode({"q": q, "limit": 12}), timeout=6))
@@ -1103,6 +1201,7 @@ def fetch(url: str, plat: str, outdir: str) -> Result:
 
 def _fetch(url: str, plat: str, outdir: str) -> Result:
     """هر پلتفرم یک زنجیره از روش‌ها دارد؛ اگر اولی نشد، بعدی."""
+    check_cancel()
     if plat == "spotify":
         return spotify_track(url, outdir)
     if plat == "soundcloud":
@@ -1116,12 +1215,13 @@ def _fetch(url: str, plat: str, outdir: str) -> Result:
     }[plat]
     last: Exception | None = None
     for fn in chains:
+        check_cancel()
         try:
             for f in Path(outdir).glob("*"):
                 if f.is_file():
                     f.unlink(missing_ok=True)
             return fn(url, outdir)
-        except UserError:
+        except (UserError, JobCancelled):
             raise
         except Exception as e:  # noqa: BLE001
             log.info("%s failed for %s: %s", fn.__name__, url, str(e)[:200])
@@ -1329,10 +1429,36 @@ def chat_lock(chat_id: int) -> asyncio.Lock:
     return lk
 
 
+async def _run_in_thread(fn, *args):
+    """تابع مسدودکننده را در thread اجرا می‌کند؛ در تایم‌اوت پروسه‌ها را می‌کشد."""
+    tok = CancelToken()
+
+    def runner():
+        _JOB.token = tok
+        try:
+            return fn(*args)
+        except JobCancelled:
+            return None
+        finally:
+            _JOB.token = None
+
+    fut = asyncio.get_running_loop().run_in_executor(None, runner)
+    fut.add_done_callback(lambda f: f.cancelled() or f.exception())
+    try:
+        return await asyncio.wait_for(asyncio.shield(fut), JOB_TIMEOUT)
+    except asyncio.TimeoutError:
+        tok.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), 10)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+
 async def _run_fetch(url: str, plat: str, tmp: str) -> Result:
     sem = HEAVY if plat in ("spotify", "soundcloud") else SEM
     async with sem:
-        return await asyncio.wait_for(asyncio.to_thread(fetch, url, plat, tmp), JOB_TIMEOUT)
+        return await _run_in_thread(fetch, url, plat, tmp)
 
 
 async def process(message: Message, url: str, plat: str) -> None:
@@ -1453,7 +1579,7 @@ async def process_audio_first(message: Message, url: str, plat: str) -> None:
             if not group:
                 status = await message.reply("⏳ در حال ساخت MP3…")
             async with HEAVY:
-                res = await asyncio.wait_for(asyncio.to_thread(ytdlp_audio, url, tmp), JOB_TIMEOUT)
+                res = await _run_in_thread(ytdlp_audio, url, tmp)
             caption = make_caption(res.caption) if res.caption else make_caption("")
             records = await deliver(message, res.items, caption)
             cache_put(key, {"items": records, "caption": caption})
@@ -1512,7 +1638,7 @@ async def process_mp3(call: CallbackQuery, vid: str) -> None:
         tmp = tempfile.mkdtemp(prefix="simfa_")
         try:
             async with HEAVY:
-                res = await asyncio.wait_for(asyncio.to_thread(ytdlp_audio, url, tmp), JOB_TIMEOUT)
+                res = await _run_in_thread(ytdlp_audio, url, tmp)
             caption = f"🤖 @{BOT_USERNAME}" if BOT_USERNAME else ""
             records = await deliver(msg, res.items, caption)
             cache_put(key, {"items": records})
@@ -1684,7 +1810,7 @@ async def main() -> None:
                 req_id = pending_add(u, plat, m)
                 await m.reply("🎬 ویدیو یا 🎵 MP3؟", reply_markup=ask_keyboard(req_id))
             else:  # شورت یوتیوب، استوری، بقیه پلتفرم‌ها، اسپاتیفای، ساندکلود: مستقیم
-                asyncio.create_task(process(m, u, plat))
+                spawn(process(m, u, plat))
         if not found and not is_group_message(m) and m.text:
             await m.answer("🔗 یک لینک از یوتیوب، اینستاگرام، تیک‌تاک، پینترست، ایکس، اسپاتیفای یا ساندکلود بفرست.")
 
@@ -1703,14 +1829,14 @@ async def main() -> None:
         except TelegramAPIError:
             pass
         if choice == "audio":
-            asyncio.create_task(process_audio_first(orig_message, url, plat))
+            spawn(process_audio_first(orig_message, url, plat))
         else:
-            asyncio.create_task(process(orig_message, url, plat))
+            spawn(process(orig_message, url, plat))
 
     @dp.callback_query(F.data.startswith("mp3:"))
     async def on_mp3(call: CallbackQuery):
         await call.answer("🎵 در حال آماده‌سازی…")
-        asyncio.create_task(process_mp3(call, call.data.split(":", 1)[1]))
+        spawn(process_mp3(call, call.data.split(":", 1)[1]))
 
     @dp.error()
     async def on_error(event):
