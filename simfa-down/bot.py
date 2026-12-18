@@ -784,7 +784,7 @@ def gallery_dl(url: str, outdir: str) -> Result:
     if DOWNLOAD_PROXY:
         cmd += ["--proxy", DOWNLOAD_PROXY]
     cmd.append(url)
-    code, _out, err = run_cmd(cmd, timeout=200)
+    code, out, err = run_cmd(cmd, timeout=200)
     files = sorted((p for p in Path(outdir).iterdir() if p.is_file()), key=natural_key)
     res = Result()
     for p in files:
@@ -796,8 +796,12 @@ def gallery_dl(url: str, outdir: str) -> Result:
         elif ext == ".gif":
             res.items.append(Item("animation", p))
     if not res.items:
-        log.info("gallery-dl failed for %s (code %s): %s", url, code, (err or "")[-300:])
-        raise RuntimeError("gallery-dl: nothing downloaded")
+        detail = ((err or "") + " " + (out or "")).strip()[-300:]
+        log.info("gallery-dl failed for %s (code %s): %s", url, code, detail)
+        msg = f"gallery-dl: nothing downloaded (code {code})"
+        if detail:
+            msg += f": {detail}"
+        raise RuntimeError(msg)
     return res
 
 
@@ -1213,7 +1217,7 @@ def _fetch(url: str, plat: str, outdir: str) -> Result:
         "tiktok": [ytdlp_video, gallery_dl],
         "x": [ytdlp_video, gallery_dl],
     }[plat]
-    last: Exception | None = None
+    errors: list[str] = []
     for fn in chains:
         check_cancel()
         try:
@@ -1225,8 +1229,8 @@ def _fetch(url: str, plat: str, outdir: str) -> Result:
             raise
         except Exception as e:  # noqa: BLE001
             log.info("%s failed for %s: %s", fn.__name__, url, str(e)[:200])
-            last = e
-    raise last or RuntimeError("failed")
+            errors.append(f"{fn.__name__}: {str(e)[:300]}")
+    raise RuntimeError(" | ".join(errors) or "failed")
 
 
 # رشته‌های سبک برای فهمیدن اینکه مشکل از سمت سرور/شبکه بوده یا خودِ محتوا قابل دریافت نیست
@@ -1245,8 +1249,13 @@ def friendly_error(e: Exception, plat: str, url: str = "") -> str:
     if plat == "instagram" and is_story(url, plat) and not COOKIES:
         return ("🔒 دیدن استوری — حتی از یک اکانت عمومی — در اینستاگرام فقط با ورود به حساب ممکن است.\n"
                 "ادمین ربات باید فایل کوکی (COOKIES_FILE) را تنظیم کند.")
-    if plat in ("instagram", "x") and any(k in s for k in ("login", "cookie", "private", "rate-limit", "nothing downloaded")):
-        return ("🔒 این پست خصوصی است یا اینستاگرام/ایکس برای دانلود نیاز به ورود دارد.\n"
+    auth_hints = ("login", "cookie", "private", "rate-limit", "rate limit",
+                  "nothing downloaded", "unauthorized", "401 unauth")
+    if plat in ("instagram", "x") and any(k in s for k in auth_hints):
+        if plat == "instagram":
+            return ("🔒 اینستاگرام برای دیدن این پست به ورود نیاز دارد.\n"
+                    "ادمین ربات باید فایل کوکی (COOKIES_FILE) را از یک اکانت تنظیم یا تازه کند.")
+        return ("🔒 این پست خصوصی است یا ایکس برای دانلود نیاز به ورود دارد.\n"
                 "ادمین ربات باید فایل کوکی (COOKIES_FILE) را تنظیم کند.")
     if plat == "youtube" and any(k in s for k in _YT_BLOCK_HINTS):
         return "🌐 سرور موقتاً از طرف یوتیوب محدود شده (نیاز به ورود/تأیید ربات). چند لحظه بعد دوباره امتحان کن."
