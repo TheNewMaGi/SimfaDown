@@ -1854,6 +1854,10 @@ async def main() -> None:
 
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
+    if not getattr(me, "can_read_all_group_messages", True):
+        log.warning("group privacy mode is ON: the bot will not see normal links in groups. "
+                    "Disable it in BotFather (/setprivacy) and re-add the bot to the group, "
+                    "or make the bot a group admin.")
     log.info("Simfa Down started as @%s", BOT_USERNAME)
     await bot.delete_webhook(drop_pending_updates=True)
     await dp.start_polling(bot, allowed_updates=["message", "callback_query", "my_chat_member"])
